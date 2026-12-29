@@ -222,18 +222,19 @@ export function createLocalWsAdapter(): ChatAdapter {
     mode: 'local',
 
     async restoreSession() {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      let parsed: StoredLocalCred;
       try {
-        const raw = localStorage.getItem(SESSION_KEY);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw) as StoredLocalCred;
-        if (parsed.phone) {
-          return await authenticate('auth:phone', { phone: parsed.phone, name: parsed.name });
-        }
-        if (!parsed.email) return null;
-        return await authenticate('auth:register', { email: parsed.email, name: parsed.name });
+        parsed = JSON.parse(raw) as StoredLocalCred;
       } catch {
         return null;
       }
+      if (parsed.phone) {
+        return await authenticate('auth:phone', { phone: parsed.phone, name: parsed.name });
+      }
+      if (!parsed.email) return null;
+      return await authenticate('auth:register', { email: parsed.email, name: parsed.name });
     },
 
     async requestPhoneOtp() {

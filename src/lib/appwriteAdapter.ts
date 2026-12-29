@@ -1302,8 +1302,11 @@ export function createAppwriteAdapter(config: AppwriteConfig): ChatAdapter {
       try {
         await account.get();
         return await bootstrap();
-      } catch {
-        return null;
+      } catch (err) {
+        if (err instanceof AppwriteException && err.code === 401) {
+          return null;
+        }
+        throw err;
       }
     },
 

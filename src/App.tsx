@@ -37,6 +37,15 @@ import { WikiTreeDrawer } from './components/WikiTreeDrawer';
 import { WorkspaceHubModal } from './components/WorkspaceHubModal';
 import { createAppwriteAdapter } from './lib/appwriteAdapter';
 import {
+  clearOfflineSnapshot,
+  getOfflineScope,
+  isNetworkError,
+  loadOfflineSnapshot,
+  mergeMessagesWithOutbox,
+  saveOfflineSnapshot,
+  type OfflineOutboxMessage,
+} from './lib/offlineCache';
+import {
   buildPageExcerpt,
   buildWikiIndex,
   loadWikiStore,
@@ -273,6 +282,14 @@ export default function App() {
   const notificationPrefsRef = useRef<NotificationPrefs>(notificationPrefs);
   const hasBootedRef = useRef(false);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
+  const outboxRef = useRef<OfflineOutboxMessage[]>([]);
+  const hydratedFromCacheRef = useRef(false);
+  const cacheLoadedRef = useRef(false);
+  const isFlushingOutboxRef = useRef(false);
+  const profilePostsRef = useRef<ProfilePost[]>([]);
+  const statusesRef = useRef<UserStatus[]>([]);
+  const scheduledMessagesRef = useRef<ScheduledMessage[]>([]);
+  const offlineScopeRef = useRef<string>(getOfflineScope(mode, config.projectId));
 
   activeConvRef.current = activeConversationId;
   activeTabRef.current = activeTab;
@@ -282,6 +299,92 @@ export default function App() {
   profilesRef.current = profiles;
   followedThreadIdsRef.current = followedThreadIds;
   notificationPrefsRef.current = notificationPrefs;
+  profilePostsRef.current = profilePosts;
+  statusesRef.current = statuses;
+  scheduledMessagesRef.current = scheduledMessages;
+  offlineScopeRef.current = getOfflineScope(mode, config.projectId);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  const persistOfflineSnapshotNow = useCallback(() => {
+    const user = currentUserRef.current;
+    if (!user) return;
+    saveOfflineSnapshot({
+      version: 1,
+      scope: offlineScopeRef.current,
+      savedAt: new Date().toISOString(),
+      user,
+      profiles: profilesRef.current,
+      conversations: conversationsRef.current,
+      messages: messagesRef.current,
+      profilePosts: profilePostsRef.current,
+      statuses: statusesRef.current,
+      scheduledMessages: scheduledMessagesRef.current,
+      followedThreadIds: followedThreadIdsRef.current,
+      activeConversationId: activeConvRef.current,
+      outbox: outboxRef.current,
+    }).catch(() => {});
+  }, []);
+
+  const flushOfflineOutbox = useCallback(async () => {
+    const adapter = adapterRef.current;
+    const user = currentUserRef.current;
+    if (!adapter || !user || isFlushingOutboxRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (outboxRef.current.length === 0) return;
+
+    isFlushingOutboxRef.current = true;
+    try {
+      const snapshotQueue = [...outboxRef.current];
+      let sentCount = 0;
+      for (const item of snapshotQueue) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+        if (!currentUserRef.current) break;
+        try {
+          const confirmed = await adapter.sendMessage({
+            id: item.clientId,
+            conversationId: item.conversationId,
+            text: item.text,
+            type: item.type,
+            attachment: item.attachment,
+            replyToId: item.replyToId,
+            replyPreview: item.replyPreview,
+            replySenderName: item.replySenderName,
+            deleteAfterViewing: item.deleteAfterViewing,
+          });
+          outboxRef.current = outboxRef.current.filter((q) => q.clientId !== item.clientId);
+          setMessages((prev) => {
+            const exists = prev.some((m) => m.id === item.clientId || m.id === confirmed.id);
+            if (!exists) return [...prev, { ...confirmed, pending: false }];
+            return prev.map((m) =>
+              m.id === item.clientId || m.id === confirmed.id
+                ? { ...confirmed, pending: false }
+                : m
+            );
+          });
+          sentCount += 1;
+        } catch (err) {
+          if (isNetworkError(err)) {
+            break;
+          }
+          // Non-network server rejection: drop from queue so it doesn't loop forever
+          outboxRef.current = outboxRef.current.filter((q) => q.clientId !== item.clientId);
+          setMessages((prev) => prev.filter((m) => m.id !== item.clientId));
+        }
+      }
+      if (sentCount > 0) {
+        persistOfflineSnapshotNow();
+        showToast(sentCount === 1 ? 'Queued message sent.' : `${sentCount} queued messages sent.`);
+      }
+    } finally {
+      isFlushingOutboxRef.current = false;
+    }
+  }, [persistOfflineSnapshotNow, showToast]);
 
   const startSidebarResize = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -309,13 +412,6 @@ export default function App() {
     },
     [sidebarWidth]
   );
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
-    }, 3200);
-  }, []);
 
   // Sync selected theme onto <html>
   useEffect(() => {
@@ -671,12 +767,18 @@ export default function App() {
       messages: ChatMessage[];
       scheduledMessages?: ScheduledMessage[];
     }) => {
+      const mergedMessages = mergeMessagesWithOutbox(
+        data.messages,
+        outboxRef.current,
+        data.user
+      );
       setCurrentUser(data.user);
       setProfiles(data.profiles);
       setConversations(data.conversations);
-      setMessages(data.messages);
-      seenMessageIdsRef.current = new Set(data.messages.map((m) => m.id));
+      setMessages(mergedMessages);
+      seenMessageIdsRef.current = new Set(mergedMessages.map((m) => m.id));
       hasBootedRef.current = true;
+      cacheLoadedRef.current = true;
       setScheduledMessages(
         Array.isArray(data.scheduledMessages)
           ? [...data.scheduledMessages].sort((a, b) => a.sendAt.localeCompare(b.sendAt))
@@ -733,7 +835,12 @@ export default function App() {
       adapterRef.current = adapter;
 
       const unsubscribe = adapter.subscribe({
-        onConnectionChange: (isConn) => setConnected(isConn),
+        onConnectionChange: (isConn) => {
+          setConnected(isConn);
+          if (isConn && outboxRef.current.length > 0) {
+            flushOfflineOutbox().catch(() => {});
+          }
+        },
         onProfileUpsert: (profile) => {
           setProfiles((prev) => {
             const exists = prev.some((p) => p.id === profile.id);
@@ -912,13 +1019,75 @@ export default function App() {
         },
       });
 
+      let cancelled = false;
+      const scope = getOfflineScope(nextMode, nextConfig.projectId);
+      hydratedFromCacheRef.current = false;
+      cacheLoadedRef.current = false;
       setBooting(true);
+
+      const cacheLoadPromise = loadOfflineSnapshot(scope)
+        .then((cached) => {
+          if (cancelled) return null;
+          if (cached && !hasBootedRef.current) {
+            outboxRef.current = cached.outbox || [];
+            const hydratedMessages = mergeMessagesWithOutbox(
+              cached.messages,
+              outboxRef.current,
+              cached.user
+            );
+            const now = Date.now();
+            const liveStatuses = cached.statuses
+              .filter((s) => new Date(s.expiresAt).getTime() > now)
+              .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+            setCurrentUser(cached.user);
+            setProfiles(cached.profiles);
+            setConversations(cached.conversations);
+            setMessages(hydratedMessages);
+            setProfilePosts(
+              [...cached.profilePosts].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+            );
+            setStatuses(liveStatuses);
+            setScheduledMessages(
+              [...cached.scheduledMessages].sort((a, b) => a.sendAt.localeCompare(b.sendAt))
+            );
+            setFollowedThreadIds(cached.followedThreadIds);
+            if (
+              cached.activeConversationId &&
+              cached.conversations.some((c) => c.id === cached.activeConversationId)
+            ) {
+              setActiveConversationId(cached.activeConversationId);
+            }
+            seenMessageIdsRef.current = new Set(hydratedMessages.map((m) => m.id));
+            hasBootedRef.current = true;
+            hydratedFromCacheRef.current = true;
+            setBooting(false);
+          }
+          cacheLoadedRef.current = true;
+          return cached;
+        })
+        .catch(() => {
+          if (!cancelled) cacheLoadedRef.current = true;
+          return null;
+        });
+
       adapter
         .restoreSession()
-        .then((res) => {
+        .then(async (res) => {
+          await cacheLoadPromise;
+          if (cancelled) return;
           if (res) {
+            hydratedFromCacheRef.current = false;
             applyBootstrap(res);
+            setConnected(true);
+            if (outboxRef.current.length > 0) {
+              flushOfflineOutbox().catch(() => {});
+            }
           } else {
+            outboxRef.current = [];
+            hydratedFromCacheRef.current = false;
+            hasBootedRef.current = false;
+            seenMessageIdsRef.current.clear();
+            clearOfflineSnapshot(scope).catch(() => {});
             setCurrentUser(null);
             setProfiles([]);
             setConversations([]);
@@ -934,14 +1103,29 @@ export default function App() {
             setActiveTab('home');
           }
         })
-        .catch(() => {
-          setCurrentUser(null);
+        .catch(async (err) => {
+          await cacheLoadPromise;
+          if (cancelled) return;
+          setConnected(false);
+          // Preserve cached session & chats whenever offline or server is unreachable
+          if (hydratedFromCacheRef.current || currentUserRef.current) {
+            return;
+          }
+          if (!isNetworkError(err)) {
+            setCurrentUser(null);
+          }
         })
-        .finally(() => setBooting(false));
+        .finally(async () => {
+          await cacheLoadPromise;
+          if (!cancelled) setBooting(false);
+        });
 
-      return unsubscribe;
+      return () => {
+        cancelled = true;
+        unsubscribe();
+      };
     },
-    [applyBootstrap]
+    [applyBootstrap, flushOfflineOutbox]
   );
 
   useEffect(() => {
@@ -951,6 +1135,67 @@ export default function App() {
       adapterRef.current?.disconnect();
     };
   }, [mode, config, attachAdapter]);
+
+  // Debounced persistent offline snapshot whenever chat/app data changes
+  useEffect(() => {
+    if (!currentUser || !cacheLoadedRef.current) return;
+    const timer = setTimeout(() => {
+      persistOfflineSnapshotNow();
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [
+    currentUser,
+    profiles,
+    conversations,
+    messages,
+    profilePosts,
+    statuses,
+    scheduledMessages,
+    followedThreadIds,
+    activeConversationId,
+    persistOfflineSnapshotNow,
+  ]);
+
+  // Flush snapshot immediately before mobile app/tab is hidden or closed
+  useEffect(() => {
+    const flushNow = () => {
+      if (currentUserRef.current && cacheLoadedRef.current) {
+        persistOfflineSnapshotNow();
+      }
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    };
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, [persistOfflineSnapshotNow]);
+
+  // Auto-resync chats and flush queued messages when network returns
+  useEffect(() => {
+    const handleOnline = () => {
+      const adapter = adapterRef.current;
+      if (!adapter || !currentUserRef.current) return;
+      adapter
+        .restoreSession()
+        .then((res) => {
+          if (res) {
+            hydratedFromCacheRef.current = false;
+            applyBootstrap(res);
+            setConnected(true);
+            flushOfflineOutbox().catch(() => {});
+          }
+        })
+        .catch(() => {
+          // Keep cached content visible if backend is still unreachable
+        });
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [applyBootstrap, flushOfflineOutbox]);
 
   // Mark regular chat messages read when switching active conversation (Snaps stay unread until viewed on profile icon)
   useEffect(() => {
@@ -1702,7 +1947,10 @@ export default function App() {
     setStatusComposerOpen(false);
     setAlertItems([]);
     hasBootedRef.current = false;
+    hydratedFromCacheRef.current = false;
+    outboxRef.current = [];
     seenMessageIdsRef.current.clear();
+    clearOfflineSnapshot(offlineScopeRef.current).catch(() => {});
   };
 
   const handleUpdateProfile = async (name: string, about: string) => {
@@ -2508,7 +2756,47 @@ export default function App() {
       pending: true,
     };
 
+    const queueMessageOffline = () => {
+      const queued: OfflineOutboxMessage = {
+        clientId,
+        conversationId: activeConversationId,
+        text,
+        type: 'text',
+        attachment: contentAttachment,
+        replyToId: optimistic.replyToId,
+        replyPreview: optimistic.replyPreview,
+        replySenderName: optimistic.replySenderName,
+        deleteAfterViewing: shouldDeleteAfterViewing,
+        createdAt: optimistic.createdAt,
+      };
+      if (!outboxRef.current.some((q) => q.clientId === clientId)) {
+        outboxRef.current = [...outboxRef.current, queued];
+      }
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === activeConversationId
+            ? {
+                ...c,
+                lastMessageText: text.slice(0, 140),
+                lastMessageSenderId: currentUser.id,
+                lastMessageAt: optimistic.createdAt,
+                lastMessageStatus: 'sent',
+              }
+            : c
+        )
+      );
+      persistOfflineSnapshotNow();
+      showToast('Saved offline — will send when back online.');
+    };
+
     setMessages((prev) => [...prev, optimistic]);
+    if (
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      (!connected && hydratedFromCacheRef.current)
+    ) {
+      queueMessageOffline();
+      return;
+    }
     try {
       const confirmed = await adapterRef.current.sendMessage({
         id: clientId,
@@ -2521,6 +2809,7 @@ export default function App() {
         replySenderName: optimistic.replySenderName,
         deleteAfterViewing: shouldDeleteAfterViewing,
       });
+      outboxRef.current = outboxRef.current.filter((q) => q.clientId !== clientId);
       setMessages((prev) => prev.map((m) => (m.id === clientId ? { ...confirmed, pending: false } : m)));
       if (mode === 'appwrite' && activeConvObj && !isBotChat && !isRssConversation(activeConvObj)) {
         const recipients = activeConvObj.participantIds.filter(
@@ -2543,6 +2832,10 @@ export default function App() {
         handleTriggerBotReply(activeConvObj, text).catch(() => {});
       }
     } catch (err) {
+      if (isNetworkError(err)) {
+        queueMessageOffline();
+        return;
+      }
       setMessages((prev) => prev.filter((m) => m.id !== clientId));
       showToast(err instanceof Error ? err.message : 'Failed to send message.');
     }

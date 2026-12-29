@@ -88,6 +88,34 @@ export default defineConfig(() => {
                 },
               },
             },
+            {
+              urlPattern: /\/storage\/buckets\/[^/]+\/files\/[^/]+\/(view|preview)(\?.*)?$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'gvone-media-cache',
+                expiration: {
+                  maxEntries: 120,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /\/api\/uploads\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'gvone-uploads-cache',
+                expiration: {
+                  maxEntries: 120,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
           ],
         },
         devOptions: {
