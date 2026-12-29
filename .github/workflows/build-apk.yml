@@ -1,0 +1,237 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: ['main']
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'App version name (e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+        type: string
+      version_code:
+        description: 'App version code integer (e.g. 1)'
+        required: false
+        default: '1'
+        type: string
+      build_aab:
+        description: 'Also build Play Store AAB bundle'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install web dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        run: npm run build
+        env:
+          VITE_BASE_PATH: ./
+          VITE_APPWRITE_ENDPOINT: ${{ vars.VITE_APPWRITE_ENDPOINT }}
+          VITE_APPWRITE_PROJECT_ID: ${{ vars.VITE_APPWRITE_PROJECT_ID }}
+          VITE_APPWRITE_DATABASE_ID: ${{ vars.VITE_APPWRITE_DATABASE_ID }}
+          VITE_APPWRITE_PROFILES_COLLECTION_ID: ${{ vars.VITE_APPWRITE_PROFILES_COLLECTION_ID }}
+          VITE_APPWRITE_CONVERSATIONS_COLLECTION_ID: ${{ vars.VITE_APPWRITE_CONVERSATIONS_COLLECTION_ID }}
+          VITE_APPWRITE_MESSAGES_COLLECTION_ID: ${{ vars.VITE_APPWRITE_MESSAGES_COLLECTION_ID }}
+          VITE_APPWRITE_BUCKET_ID: ${{ vars.VITE_APPWRITE_BUCKET_ID }}
+
+      - name: Create Capacitor Android project
+        run: |
+          npm install --no-save --legacy-peer-deps \
+            @capacitor/core@7 \
+            @capacitor/cli@7 \
+            @capacitor/android@7
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Android permissions & version
+        env:
+          VERSION_NAME: ${{ inputs.version_name || '1.0.0' }}
+          VERSION_CODE: ${{ inputs.version_code || '1' }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          # 1. Inject permissions needed by Gvone (camera, mic, calls, notifications)
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          manifest = manifest_path.read_text(encoding="utf-8")
+          perms = [
+              'android.permission.INTERNET',
+              'android.permission.CAMERA',
+              'android.permission.RECORD_AUDIO',
+              'android.permission.MODIFY_AUDIO_SETTINGS',
+              'android.permission.POST_NOTIFICATIONS',
+              'android.permission.VIBRATE',
+              'android.permission.ACCESS_NETWORK_STATE',
+              'android.permission.WAKE_LOCK',
+          ]
+          inserts = []
+          for p in perms:
+              if p not in manifest:
+                  inserts.append(f'    <uses-permission android:name="{p}" />')
+          if inserts:
+              manifest = manifest.replace(
+                  "</manifest>",
+                  "\n".join(inserts) + "\n</manifest>"
+              )
+          # Ensure keyboard resizes WebView cleanly on mobile
+          if 'android:windowSoftInputMode' not in manifest:
+              manifest = manifest.replace(
+                  'android:launchMode="singleTask"',
+                  'android:launchMode="singleTask"\n            android:windowSoftInputMode="adjustResize"'
+              )
+          manifest_path.write_text(manifest, encoding="utf-8")
+
+          # 2. Apply versionCode & versionName to build.gradle
+          gradle_path = Path("android/app/build.gradle")
+          gradle = gradle_path.read_text(encoding="utf-8")
+          v_name = os.environ.get("VERSION_NAME", "1.0.0").strip() or "1.0.0"
+          v_code = os.environ.get("VERSION_CODE", "1").strip()
+          if not v_code.isdigit():
+              v_code = "1"
+          gradle = re.sub(r'versionCode\s+\d+', f'versionCode {v_code}', gradle, count=1)
+          gradle = re.sub(r'versionName\s+"[^"]*"', f'versionName "{v_name}"', gradle, count=1)
+          gradle_path.write_text(gradle, encoding="utf-8")
+          PY
+
+      - name: Apply Gvone app launcher icon
+        run: |
+          if [ ! -f public/pwa-512x512.png ]; then
+            echo "No pwa-512x512.png found, keeping default icon."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+          try:
+              from PIL import Image
+          except ImportError:
+              subprocess.check_call(["pip", "install", "-q", "Pillow"])
+              from PIL import Image
+
+          src = Image.open("public/pwa-512x512.png").convert("RGBA")
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          res_dir = Path("android/app/src/main/res")
+          for folder, px in sizes.items():
+              target = res_dir / folder
+              if target.exists():
+                  resized = src.resize((px, px), Image.LANCZOS)
+                  resized.save(target / "ic_launcher.png")
+                  resized.save(target / "ic_launcher_round.png")
+                  resized.save(target / "ic_launcher_foreground.png")
+          PY
+
+      - name: Build Debug APK (ready to install)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../Gvone-debug.apk
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gvone-debug-apk
+          path: Gvone-debug.apk
+          retention-days: 30
+
+      - name: Build Release APK & Play Store AAB
+        if: ${{ inputs.build_aab != false }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          ./gradlew assembleRelease bundleRelease --no-daemon
+          cd ..
+
+          APK_SRC="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          AAB_SRC="android/app/build/outputs/bundle/release/app-release.aab"
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+
+            # Align and sign Release APK
+            "$BUILD_TOOLS/zipalign" -v -p 4 "$APK_SRC" Gvone-aligned.apk
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks release.jks \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --out Gvone-release.apk \
+              Gvone-aligned.apk
+            rm -f Gvone-aligned.apk
+
+            # Sign Play Store AAB
+            jarsigner -verbose -sigalg SHA256withRSA -digestalg SHA-256 \
+              -keystore release.jks \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              "$AAB_SRC" \
+              "$KEY_ALIAS"
+            cp "$AAB_SRC" Gvone-playstore.aab
+            rm -f release.jks
+          else
+            echo "Keystore secrets not set — uploading unsigned release APK & AAB."
+            cp "$APK_SRC" Gvone-release-unsigned.apk
+            cp "$AAB_SRC" Gvone-playstore-unsigned.aab
+          fi
+
+      - name: Upload Release APK & AAB artifacts
+        if: ${{ inputs.build_aab != false }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gvone-release-bundle
+          path: |
+            Gvone-release.apk
+            Gvone-playstore.aab
+            Gvone-release-unsigned.apk
+            Gvone-playstore-unsigned.aab
+          if-no-files-found: ignore
+          retention-days: 30
