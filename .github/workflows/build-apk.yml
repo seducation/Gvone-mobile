@@ -43,7 +43,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: 'npm'
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -51,8 +50,16 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify pre-installed Android SDK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "Using Android SDK at: $SDK_DIR"
+          ls -la "$SDK_DIR" || true
+          if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Install web dependencies
         run: npm install --legacy-peer-deps
@@ -79,6 +86,7 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/local.properties
 
       - name: Configure Android permissions & version
         env:
@@ -102,16 +110,9 @@ jobs:
               'android.permission.ACCESS_NETWORK_STATE',
               'android.permission.WAKE_LOCK',
           ]
-          inserts = []
-          for p in perms:
-              if p not in manifest:
-                  inserts.append(f'    <uses-permission android:name="{p}" />')
+          inserts = [f'    <uses-permission android:name="{p}" />' for p in perms if p not in manifest]
           if inserts:
-              manifest = manifest.replace(
-                  "</manifest>",
-                  "\n".join(inserts) + "\n</manifest>"
-              )
-          # Ensure keyboard resizes WebView cleanly on mobile
+              manifest = manifest.replace("</manifest>", "\n".join(inserts) + "\n</manifest>")
           if 'android:windowSoftInputMode' not in manifest:
               manifest = manifest.replace(
                   'android:launchMode="singleTask"',
@@ -137,14 +138,22 @@ jobs:
             echo "No pwa-512x512.png found, keeping default icon."
             exit 0
           fi
-          python3 - <<'PY'
-          import subprocess
+          RES_DIR="android/app/src/main/res"
+          if command -v convert >/dev/null 2>&1; then
+            for entry in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+              FOLDER="${entry%%:*}"
+              PX="${entry##*:}"
+              if [ -d "$RES_DIR/$FOLDER" ]; then
+                convert public/pwa-512x512.png -resize "${PX}x${PX}" "$RES_DIR/$FOLDER/ic_launcher.png"
+                cp "$RES_DIR/$FOLDER/ic_launcher.png" "$RES_DIR/$FOLDER/ic_launcher_round.png"
+                cp "$RES_DIR/$FOLDER/ic_launcher.png" "$RES_DIR/$FOLDER/ic_launcher_foreground.png"
+              fi
+            done
+            echo "Applied Gvone icon via ImageMagick."
+          else
+            python3 - <<'PY' || echo "Skipping custom icon generation."
           from pathlib import Path
-          try:
-              from PIL import Image
-          except ImportError:
-              subprocess.check_call(["pip", "install", "-q", "Pillow"])
-              from PIL import Image
+          from PIL import Image
 
           src = Image.open("public/pwa-512x512.png").convert("RGBA")
           sizes = {
@@ -163,12 +172,13 @@ jobs:
                   resized.save(target / "ic_launcher_round.png")
                   resized.save(target / "ic_launcher_foreground.png")
           PY
+          fi
 
       - name: Build Debug APK (ready to install)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk ../Gvone-debug.apk
 
       - name: Upload Debug APK artifact
@@ -186,18 +196,15 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          cd android
-          ./gradlew assembleRelease bundleRelease --no-daemon
-          cd ..
+          ./android/gradlew -p android assembleRelease bundleRelease --no-daemon --stacktrace
 
           APK_SRC="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           AAB_SRC="android/app/build/outputs/bundle/release/app-release.aab"
 
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > release.jks
-            BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+            BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
 
-            # Align and sign Release APK
             "$BUILD_TOOLS/zipalign" -v -p 4 "$APK_SRC" Gvone-aligned.apk
             "$BUILD_TOOLS/apksigner" sign \
               --ks release.jks \
@@ -208,7 +215,6 @@ jobs:
               Gvone-aligned.apk
             rm -f Gvone-aligned.apk
 
-            # Sign Play Store AAB
             jarsigner -verbose -sigalg SHA256withRSA -digestalg SHA-256 \
               -keystore release.jks \
               -storepass "$KEYSTORE_PASSWORD" \
